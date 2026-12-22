@@ -1,25 +1,29 @@
-//! OS integration: console attachment, message boxes, the toast popup and
-//! the Recycle Bin. The real implementation is Windows-only; on other
-//! platforms these become harmless stubs so the crate compiles and its
-//! unit tests run anywhere.
+//! OS integration: console attachment, message boxes, the toast popup, the
+//! category chooser, the scanning indicator, free-space queries and the
+//! Recycle Bin. The real implementation is Windows-only; on other platforms
+//! these become harmless stubs so the crate compiles and its unit tests run
+//! anywhere.
 
-#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::ptr::null_mut;
 #[cfg(windows)]
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
+#[cfg(windows)]
+use winapi::shared::basetsd::LONG_PTR;
 #[cfg(windows)]
 use winapi::shared::minwindef::{DWORD, LPARAM, LRESULT, UINT, WPARAM};
 #[cfg(windows)]
 use winapi::shared::ntdef::LUID;
 #[cfg(windows)]
-use winapi::shared::windef::{HWND, RECT};
+use winapi::shared::windef::{HBRUSH, HFONT, HMENU, HWND, POINT, RECT};
 #[cfg(windows)]
 use winapi::um::fileapi::{
-    CreateFileW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, SetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
+    SetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 #[cfg(windows)]
 use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -33,13 +37,13 @@ use winapi::um::processthreadsapi::{GetCurrentProcess, OpenProcessToken};
 use winapi::um::securitybaseapi::{AdjustTokenPrivileges, GetTokenInformation};
 #[cfg(windows)]
 use winapi::um::shellapi::{
-    ShellExecuteW, SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION,
+    SHEmptyRecycleBinW, SHQueryRecycleBinW, ShellExecuteW, SHERB_NOCONFIRMATION,
     SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
 #[cfg(windows)]
 use winapi::um::winbase::{
-    LookupPrivilegeValueW, MoveFileExW, DRIVE_FIXED, MOVEFILE_DELAY_UNTIL_REBOOT,
-    STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    LookupPrivilegeValueW, MoveFileExW, DRIVE_FIXED, MOVEFILE_DELAY_UNTIL_REBOOT, STD_ERROR_HANDLE,
+    STD_OUTPUT_HANDLE,
 };
 #[cfg(windows)]
 use winapi::um::wincon::{AttachConsole, ATTACH_PARENT_PROCESS};
@@ -47,10 +51,12 @@ use winapi::um::wincon::{AttachConsole, ATTACH_PARENT_PROCESS};
 use winapi::um::wingdi::*;
 #[cfg(windows)]
 use winapi::um::winnt::{
-    FILE_ATTRIBUTE_READONLY, FILE_SHARE_WRITE, GENERIC_WRITE, HANDLE, LUID_AND_ATTRIBUTES,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
+    TokenElevation, TokenElevationType, TokenElevationTypeDefault, FILE_ATTRIBUTE_READONLY,
+    FILE_SHARE_WRITE, GENERIC_WRITE, HANDLE, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+#[cfg(windows)]
+use winapi::um::winreg::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 #[cfg(windows)]
 use winapi::um::winuser::*;
 
@@ -109,7 +115,7 @@ pub fn enable_cleanup_privileges() {
 #[cfg(not(windows))]
 pub fn enable_cleanup_privileges() {}
 
-/// Is this process running with a full administrator token? Used only to warn
+/// Is this process running with a full administrator token? Used to warn
 /// the user: without elevation `C:\Windows\Temp` and `C:\Windows\Prefetch`
 /// cannot be cleaned and every file there is reported as "access denied".
 #[cfg(windows)]
@@ -155,11 +161,12 @@ pub fn is_elevated() -> bool {
 /// return true if the elevated copy was started (the caller should then
 /// exit).
 ///
-/// The embedded manifest already asks for Administrator, so this only fires
-/// when that request was not honoured (a binary built without the manifest,
-/// UAC switched off, or a plain standard account). It is deliberately **not**
-/// used for `--silent` runs: a scheduled task has nobody to answer a UAC
-/// prompt, and blocking on one would hang the task.
+/// The embedded manifest is `asInvoker` so `--help`, `--dry-run` and unit
+/// tests never trigger UAC; the double-click GUI flow calls this to obtain
+/// the Administrator rights that `C:\Windows\Temp` and `Prefetch` need. It is
+/// deliberately **not** used for console/`--silent` runs: a scheduled task
+/// has nobody to answer a UAC prompt, and a CLI process must not lose its
+/// output and exit code to a new process.
 #[cfg(windows)]
 pub fn relaunch_as_admin() -> bool {
     unsafe {
@@ -279,26 +286,6 @@ pub fn attach_console() -> bool {
 
 // ------------------------------------------------------------- dialog box
 
-/// Yes/No question box. Default button is "No" — deleting must be a
-/// deliberate choice.
-#[cfg(windows)]
-pub fn confirm_box(title: &str, text: &str) -> bool {
-    unsafe {
-        MessageBoxW(
-            null_mut(),
-            wide(text).as_ptr(),
-            wide(title).as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) == IDYES
-    }
-}
-
-#[cfg(not(windows))]
-pub fn confirm_box(_title: &str, text: &str) -> bool {
-    println!("{}", text);
-    false
-}
-
 /// Simple OK information box.
 #[cfg(windows)]
 pub fn info_box(title: &str, text: &str) {
@@ -317,19 +304,567 @@ pub fn info_box(_title: &str, text: &str) {
     println!("{}", text);
 }
 
-// ------------------------------------------------------------------ toast
+/// One selectable row in the GUI chooser.
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub label: String,
+    pub detail: String,
+    pub checked: bool,
+}
+
+/// What the user did in the chooser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChoiceOutcome {
+    /// One bool per `Choice`, in the same order.
+    Confirmed(Vec<bool>),
+    Cancelled,
+}
 
 #[cfg(windows)]
-const TOAST_DURATION_MS: u32 = 4500;
+const DLG_ID_CLEAN: usize = 1001;
 #[cfg(windows)]
-const TOAST_W: i32 = 360;
+const DLG_ID_LOG: usize = 1003;
 #[cfg(windows)]
-const TOAST_H: i32 = 142;
+const DLG_ID_CANCEL: usize = 2; // IDCANCEL
 #[cfg(windows)]
-const MARGIN: i32 = 12;
+const DLG_CHECKBOX_BASE: usize = 100;
 
 #[cfg(windows)]
-static TOAST_STATE: OnceLock<(String, bool)> = OnceLock::new();
+struct DialogState {
+    checkboxes: Vec<HWND>,
+    result: Option<Vec<bool>>,
+    font: HFONT,
+    log_path: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+fn scale_for_dpi(value: i32) -> i32 {
+    let dpi = unsafe { GetDpiForSystem() } as i32;
+    let dpi = if dpi <= 0 { 96 } else { dpi };
+    (value * dpi + 48) / 96
+}
+
+#[cfg(windows)]
+fn work_area_near_cursor() -> RECT {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_null() {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                return info.rcWork;
+            }
+        }
+        let mut work: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
+        work
+    }
+}
+
+#[cfg(windows)]
+unsafe fn create_ui_font(pixel_size: i32) -> HFONT {
+    CreateFontW(
+        -pixel_size,
+        0,
+        0,
+        0,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        wide("Segoe UI").as_ptr(),
+    )
+}
+
+#[cfg(windows)]
+unsafe fn register_class(
+    class_name: &[u16],
+    proc: unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT,
+    background: HBRUSH,
+) {
+    let hinst = GetModuleHandleW(null_mut());
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: null_mut(),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: background,
+        lpszMenuName: null_mut(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+}
+
+#[cfg(windows)]
+unsafe fn open_path(path: &Path) {
+    let file = wide(&path.to_string_lossy());
+    let verb = wide("open");
+    ShellExecuteW(
+        null_mut(),
+        verb.as_ptr(),
+        file.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        SW_SHOWNORMAL,
+    );
+}
+
+/// Modal chooser with one checkbox per cleaning category. "Cancel" is the
+/// default button, so deleting always stays a deliberate choice.
+#[cfg(windows)]
+pub fn choose_categories(
+    title: &str,
+    intro: &str,
+    choices: &[Choice],
+    log_path: Option<&Path>,
+) -> ChoiceOutcome {
+    unsafe {
+        let class_name = wide("TempCleanerChoices");
+        register_class(&class_name, choose_proc, GetSysColorBrush(COLOR_BTNFACE));
+        let hinst = GetModuleHandleW(null_mut());
+
+        let margin = scale_for_dpi(16);
+        let width = scale_for_dpi(560);
+        let intro_h = scale_for_dpi(100);
+        let row_h = scale_for_dpi(26);
+        let button_h = scale_for_dpi(30);
+        let button_w = scale_for_dpi(96);
+        let gap = scale_for_dpi(8);
+        let footer_gap = scale_for_dpi(14);
+        let footer_y = margin + intro_h + row_h * choices.len() as i32 + footer_gap;
+        let client_h = footer_y + button_h + margin + scale_for_dpi(4);
+
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let ex_style = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: client_h,
+        };
+        AdjustWindowRectEx(&mut rc, style, 0, ex_style);
+        let outer_w = rc.right - rc.left;
+        let outer_h = rc.bottom - rc.top;
+        let work = work_area_near_cursor();
+        let x = work.left + ((work.right - work.left) - outer_w).max(0) / 2;
+        let y = work.top + ((work.bottom - work.top) - outer_h).max(0) / 2;
+
+        let font = create_ui_font(scale_for_dpi(15));
+        let state = Box::new(DialogState {
+            checkboxes: Vec::with_capacity(choices.len()),
+            result: None,
+            font,
+            log_path: log_path.map(Path::to_path_buf),
+        });
+        let state_ptr = Box::into_raw(state);
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            wide(title).as_ptr(),
+            style,
+            x,
+            y,
+            outer_w,
+            outer_h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            state_ptr as *mut _,
+        );
+        if hwnd.is_null() {
+            let state = Box::from_raw(state_ptr);
+            DeleteObject(state.font as _);
+            return ChoiceOutcome::Cancelled;
+        }
+        let state = &mut *state_ptr;
+
+        let intro_ctrl = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            wide(intro).as_ptr(),
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            margin,
+            margin,
+            width - 2 * margin,
+            intro_h,
+            hwnd,
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if !intro_ctrl.is_null() {
+            SendMessageW(intro_ctrl, WM_SETFONT, state.font as usize, 1);
+        }
+
+        for (i, choice) in choices.iter().enumerate() {
+            let label = if choice.detail.is_empty() {
+                choice.label.clone()
+            } else {
+                format!("{}  —  {}", choice.label, choice.detail)
+            };
+            let cb = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(&label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                margin,
+                margin + intro_h + row_h * i as i32,
+                width - 2 * margin,
+                row_h,
+                hwnd,
+                (DLG_CHECKBOX_BASE + i) as usize as HMENU,
+                hinst,
+                null_mut(),
+            );
+            if !cb.is_null() {
+                SendMessageW(cb, WM_SETFONT, state.font as usize, 1);
+                SendMessageW(
+                    cb,
+                    BM_SETCHECK,
+                    if choice.checked {
+                        BST_CHECKED as WPARAM
+                    } else {
+                        BST_UNCHECKED as WPARAM
+                    },
+                    0,
+                );
+                state.checkboxes.push(cb);
+            }
+        }
+
+        let cancel_x = width - margin - button_w;
+        let clean_x = cancel_x - gap - button_w;
+        let make_button = |text: &str, id: usize, bx: i32, default: bool| -> HWND {
+            let btn_style = if default {
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON
+            } else {
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON
+            };
+            let h = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(text).as_ptr(),
+                btn_style,
+                bx,
+                footer_y,
+                button_w,
+                button_h,
+                hwnd,
+                id as usize as HMENU,
+                hinst,
+                null_mut(),
+            );
+            if !h.is_null() {
+                SendMessageW(h, WM_SETFONT, state.font as usize, 1);
+            }
+            h
+        };
+        make_button("Cancel", DLG_ID_CANCEL, cancel_x, true);
+        make_button("Clean", DLG_ID_CLEAN, clean_x, false);
+        if state.log_path.is_some() {
+            make_button("Open log", DLG_ID_LOG, margin, false);
+        }
+
+        let focus = GetDlgItem(hwnd, DLG_ID_CANCEL as i32);
+        if !focus.is_null() {
+            SetFocus(focus);
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            let r = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if r <= 0 {
+                break;
+            }
+            if IsDialogMessageW(hwnd, &mut msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        let result = (*state_ptr).result.take();
+        let state = Box::from_raw(state_ptr);
+        DeleteObject(state.font as _);
+        match result {
+            Some(values) => ChoiceOutcome::Confirmed(values),
+            None => ChoiceOutcome::Cancelled,
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn choose_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = lp as *const CREATESTRUCTW;
+        if !cs.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as LONG_PTR);
+        }
+    }
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
+    match msg {
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as usize;
+            if !state.is_null() {
+                let state = &mut *state;
+                if id == DLG_ID_CLEAN {
+                    let values: Vec<bool> = state
+                        .checkboxes
+                        .iter()
+                        .map(|cb| SendMessageW(*cb, BM_GETCHECK, 0, 0) != 0)
+                        .collect();
+                    state.result = Some(values);
+                    DestroyWindow(hwnd);
+                } else if id == DLG_ID_CANCEL {
+                    state.result = None;
+                    DestroyWindow(hwnd);
+                } else if id == DLG_ID_LOG {
+                    if let Some(path) = &state.log_path {
+                        open_path(path);
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            if !state.is_null() {
+                (*state).result = None;
+            }
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn choose_categories(
+    _title: &str,
+    intro: &str,
+    choices: &[Choice],
+    _log_path: Option<&Path>,
+) -> ChoiceOutcome {
+    println!("{}", intro);
+    for c in choices {
+        println!(
+            "  [{}] {}{}",
+            if c.checked { "x" } else { " " },
+            c.label,
+            if c.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", c.detail)
+            }
+        );
+    }
+    ChoiceOutcome::Cancelled
+}
+
+// -------------------------------------------------------- scanning indicator
+
+/// Small "working…" window shown while the scan runs. Dropping it closes the
+/// window.
+#[cfg(windows)]
+pub struct Busy {
+    hwnd: HWND,
+    font: HFONT,
+    class_name: Vec<u16>,
+}
+
+#[cfg(windows)]
+impl Drop for Busy {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+            }
+            if !self.font.is_null() {
+                DeleteObject(self.font as _);
+            }
+            UnregisterClassW(self.class_name.as_ptr(), GetModuleHandleW(null_mut()));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct Busy;
+
+#[cfg(windows)]
+unsafe extern "system" fn busy_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(windows)]
+pub fn show_busy(text: &str) -> Busy {
+    unsafe {
+        let class_name = wide("TempCleanerBusy");
+        register_class(&class_name, busy_proc, GetSysColorBrush(COLOR_BTNFACE));
+        let hinst = GetModuleHandleW(null_mut());
+        let width = scale_for_dpi(340);
+        let height = scale_for_dpi(76);
+        let work = work_area_near_cursor();
+        let x = work.left + ((work.right - work.left) - width).max(0) / 2;
+        let y = work.top + ((work.bottom - work.top) - height).max(0) / 2;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            wide("Temp Cleaner").as_ptr(),
+            WS_POPUP | WS_BORDER,
+            x,
+            y,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        let mut font: HFONT = null_mut();
+        if !hwnd.is_null() {
+            font = create_ui_font(scale_for_dpi(15));
+            let ctrl = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | SS_CENTER,
+                scale_for_dpi(10),
+                scale_for_dpi(14),
+                width - scale_for_dpi(20),
+                height - scale_for_dpi(24),
+                hwnd,
+                null_mut(),
+                hinst,
+                null_mut(),
+            );
+            if !ctrl.is_null() {
+                SendMessageW(ctrl, WM_SETFONT, font as usize, 1);
+            }
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+        }
+        Busy {
+            hwnd,
+            font,
+            class_name,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_busy(_text: &str) -> Busy {
+    Busy
+}
+
+/// Process pending window messages (keeps the busy window responsive while
+/// the scan runs on a worker thread).
+#[cfg(windows)]
+pub fn pump_messages() {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pump_messages() {}
+
+// ------------------------------------------------------------------- toast
+
+#[cfg(windows)]
+const TOAST_DURATION_MS: u32 = 7000;
+#[cfg(windows)]
+const TOAST_WIDTH_DIP: i32 = 360;
+#[cfg(windows)]
+const MARGIN_DIP: i32 = 12;
+
+#[cfg(windows)]
+struct ToastState {
+    text: String,
+    success: bool,
+    dark: bool,
+}
+
+#[cfg(windows)]
+static TOAST_STATE: Mutex<Option<ToastState>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn toast_snapshot() -> (String, bool, bool) {
+    match TOAST_STATE.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(s) => (s.text.clone(), s.success, s.dark),
+            None => (String::new(), true, false),
+        },
+        Err(_) => (String::new(), true, false),
+    }
+}
+
+/// Does Windows use the dark app theme (`AppsUseLightTheme == 0`)?
+#[cfg(windows)]
+fn system_uses_dark_theme() -> bool {
+    unsafe {
+        let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let value = wide("AppsUseLightTheme");
+        let mut data: DWORD = 1;
+        let mut size: DWORD = std::mem::size_of::<DWORD>() as DWORD;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut DWORD as *mut _,
+            &mut size,
+        );
+        status == 0 && data == 0
+    }
+}
+
+/// Height a block of text needs when word-wrapped to `width` pixels.
+#[cfg(windows)]
+unsafe fn measure_text_height(text: &str, width: i32, font: HFONT) -> i32 {
+    let hdc = GetDC(null_mut());
+    if hdc.is_null() {
+        return 0;
+    }
+    let old = SelectObject(hdc, font as _);
+    let mut text_wide = wide(text);
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: 0,
+    };
+    DrawTextW(
+        hdc,
+        text_wide.as_mut_ptr(),
+        -1,
+        &mut rect,
+        DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX,
+    );
+    SelectObject(hdc, old);
+    ReleaseDC(null_mut(), hdc);
+    rect.bottom - rect.top
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -340,63 +875,51 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
 
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            let (text, success, dark) = toast_snapshot();
 
-            // Background
-            let bg = CreateSolidBrush(RGB(32, 33, 36));
-            FillRect(hdc, &rc, bg);
-            DeleteObject(bg as _);
-
-            let (text, success) = TOAST_STATE
-                .get()
-                .map(|(t, s)| (t.as_str(), *s))
-                .unwrap_or(("", true));
+            let (bg, fg): ((u8, u8, u8), (u8, u8, u8)) = if dark {
+                ((32, 33, 36), (255, 255, 255))
+            } else {
+                ((244, 244, 244), (32, 33, 36))
+            };
+            let bg_brush = CreateSolidBrush(RGB(bg.0, bg.1, bg.2));
+            FillRect(hdc, &rc, bg_brush);
+            DeleteObject(bg_brush as _);
 
             // Accent bar on the left: green = cleaned, blue = nothing to do
-            let (r, g, b) = if success { (76, 175, 80) } else { (66, 133, 244) };
+            let (r, g, b) = if success {
+                (76, 175, 80)
+            } else {
+                (66, 133, 244)
+            };
             let accent = CreateSolidBrush(RGB(r, g, b));
             let bar = RECT {
                 left: 0,
                 top: 0,
-                right: 5,
+                right: scale_for_dpi(5),
                 bottom: rc.bottom,
             };
             FillRect(hdc, &bar, accent);
             DeleteObject(accent as _);
 
-            // Text
-            let font = CreateFontW(
-                -17,
-                0,
-                0,
-                0,
-                FW_NORMAL as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                DEFAULT_PITCH as u32,
-                wide("Segoe UI").as_ptr(),
-            );
+            let font = create_ui_font(scale_for_dpi(16));
             let old = SelectObject(hdc, font as _);
             SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, RGB(255, 255, 255));
+            SetTextColor(hdc, RGB(fg.0, fg.1, fg.2));
 
-            let text = wide(text);
+            let text_wide = wide(&text);
             let mut tr = RECT {
-                left: 20,
-                top: 10,
-                right: rc.right - 10,
-                bottom: rc.bottom - 10,
+                left: scale_for_dpi(20),
+                top: scale_for_dpi(14),
+                right: rc.right - scale_for_dpi(12),
+                bottom: rc.bottom - scale_for_dpi(12),
             };
             DrawTextW(
                 hdc,
-                text.as_ptr(),
+                text_wide.as_ptr(),
                 -1,
                 &mut tr,
-                DT_LEFT | DT_VCENTER | DT_WORDBREAK,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
             );
 
             SelectObject(hdc, old);
@@ -421,36 +944,39 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// Show the auto-dismissing toast in the bottom-right corner.
-/// `success = false` renders a blue "nothing to clean" variant.
-/// Clicking the toast dismisses it immediately.
+/// Show the auto-dismissing toast on the monitor under the mouse pointer.
+/// `success = false` renders a blue "nothing to clean" variant. The height
+/// grows to fit the summary and everything scales with the system DPI; the
+/// colours follow the Windows light/dark app theme.
 #[cfg(windows)]
 pub fn show_toast(text: &str, success: bool) {
-    let _ = TOAST_STATE.set((text.to_string(), success));
+    let dark = system_uses_dark_theme();
+    if let Ok(mut slot) = TOAST_STATE.lock() {
+        *slot = Some(ToastState {
+            text: text.to_string(),
+            success,
+            dark,
+        });
+    }
 
     unsafe {
-        let hinst = GetModuleHandleW(null_mut());
         let class_name = wide("TempCleanerToast");
+        register_class(&class_name, wnd_proc, null_mut());
 
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinst,
-            hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: null_mut(),
-            lpszMenuName: null_mut(),
-            lpszClassName: class_name.as_ptr(),
-        };
-        RegisterClassW(&wc);
+        let width = scale_for_dpi(TOAST_WIDTH_DIP);
+        let pad_left = scale_for_dpi(20);
+        let pad_right = scale_for_dpi(12);
+        let pad_y = scale_for_dpi(14);
+        let text_width = (width - pad_left - pad_right).max(scale_for_dpi(120));
 
-        // Bottom-right corner of the usable desktop area (above the taskbar)
-        let mut work: RECT = std::mem::zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
-        let x = work.right - TOAST_W - MARGIN;
-        let y = work.bottom - TOAST_H - MARGIN;
+        let font = create_ui_font(scale_for_dpi(16));
+        let text_height = measure_text_height(text, text_width, font);
+        DeleteObject(font as _);
+        let height = (text_height + pad_y * 2).clamp(scale_for_dpi(92), scale_for_dpi(520));
+        let work = work_area_near_cursor();
+        let margin = scale_for_dpi(MARGIN_DIP);
+        let x = (work.right - width - margin).max(work.left);
+        let y = (work.bottom - height - margin).max(work.top);
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -459,11 +985,11 @@ pub fn show_toast(text: &str, success: bool) {
             WS_POPUP,
             x,
             y,
-            TOAST_W,
-            TOAST_H,
+            width,
+            height,
             null_mut(),
             null_mut(),
-            hinst,
+            GetModuleHandleW(null_mut()),
             null_mut(),
         );
         if hwnd.is_null() {
@@ -471,7 +997,8 @@ pub fn show_toast(text: &str, success: bool) {
         }
 
         // Rounded corners
-        let rgn = CreateRoundRectRgn(0, 0, TOAST_W + 1, TOAST_H + 1, 14, 14);
+        let rounded = scale_for_dpi(14);
+        let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, rounded, rounded);
         SetWindowRgn(hwnd, rgn, 1);
 
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -489,6 +1016,33 @@ pub fn show_toast(text: &str, success: bool) {
 #[cfg(not(windows))]
 pub fn show_toast(text: &str, _success: bool) {
     println!("{}", text);
+}
+
+// ------------------------------------------------------------- free space
+
+/// Bytes available to the current user on the volume holding `path`.
+#[cfg(windows)]
+pub fn free_space_bytes(path: &Path) -> Option<u64> {
+    unsafe {
+        let mut available: u64 = 0;
+        let wide_path = wide(&path.to_string_lossy());
+        let ok = GetDiskFreeSpaceExW(
+            wide_path.as_ptr(),
+            &mut available as *mut u64 as *mut _,
+            null_mut(),
+            null_mut(),
+        );
+        if ok != 0 {
+            Some(available)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn free_space_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 // ------------------------------------------------------------ recycle bin
@@ -527,7 +1081,11 @@ fn query_recycle_bin(root: &str) -> Option<u64> {
         if SHQueryRecycleBinW(wide(root).as_ptr(), &mut info) < 0 {
             return None;
         }
-        Some(if info.i64Size > 0 { info.i64Size as u64 } else { 0 })
+        Some(if info.i64Size > 0 {
+            info.i64Size as u64
+        } else {
+            0
+        })
     }
 }
 

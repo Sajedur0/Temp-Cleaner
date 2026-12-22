@@ -2,8 +2,11 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Rotate the log file once it grows past this size.
+pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 /// Human-readable size: `512 B`, `12.30 KB`, `1.25 GB`, …
 pub fn format_size(bytes: u64) -> String {
@@ -66,6 +69,40 @@ pub fn format_timestamp(t: SystemTime) -> String {
     )
 }
 
+/// Escape a string for embedding inside a JSON string literal.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Rename `path` to `path.1` when it is at least `limit` bytes long.
+fn rotate_log_if_needed(path: &Path, limit: u64) {
+    let too_big = std::fs::metadata(path)
+        .map(|m| m.len() >= limit)
+        .unwrap_or(false);
+    if !too_big {
+        return;
+    }
+    let mut old = path.as_os_str().to_os_string();
+    old.push(".1");
+    let old = PathBuf::from(old);
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::rename(path, &old);
+}
+
 /// Writes timestamped lines to an optional log file, and (if enabled) to the
 /// console. `detail` lines only reach the console in verbose mode, so a
 /// normal run stays short while the log file keeps the full picture.
@@ -81,7 +118,12 @@ impl Logger {
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            rotate_log_if_needed(p, MAX_LOG_BYTES);
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+            {
                 Ok(f) => Some(BufWriter::new(f)),
                 Err(e) => {
                     if console {
@@ -110,6 +152,13 @@ impl Logger {
             println!("{}", msg);
         }
         self.write_file(msg);
+    }
+
+    /// Flush buffered log lines to disk.
+    pub fn flush(&mut self) {
+        if let Some(f) = &mut self.file {
+            let _ = f.flush();
+        }
     }
 
     fn write_file(&mut self, msg: &str) {
@@ -144,10 +193,7 @@ mod tests {
 
     #[test]
     fn timestamps() {
-        assert_eq!(
-            format_timestamp(UNIX_EPOCH),
-            "1970-01-01 00:00:00 UTC"
-        );
+        assert_eq!(format_timestamp(UNIX_EPOCH), "1970-01-01 00:00:00 UTC");
         assert_eq!(
             format_timestamp(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             "2023-11-14 22:13:20 UTC"
@@ -156,5 +202,33 @@ mod tests {
             format_timestamp(UNIX_EPOCH + Duration::from_secs(951_782_400)),
             "2000-02-29 00:00:00 UTC" // leap day
         );
+    }
+
+    #[test]
+    fn json_escaping() {
+        assert_eq!(json_escape(r#"C:\Temp\a"b"#), r#"C:\\Temp\\a\"b"#);
+        assert_eq!(json_escape("line\nbreak\t!"), "line\\nbreak\\t!");
+        assert_eq!(json_escape("\u{1}"), "\\u0001");
+    }
+
+    #[test]
+    fn log_rotation_keeps_the_previous_file() {
+        let dir = std::env::temp_dir().join(format!("temp_cleaner_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("TempCleaner.log");
+        std::fs::write(&path, b"old contents").unwrap();
+
+        rotate_log_if_needed(&path, 4);
+        assert!(!path.exists());
+        let rotated = dir.join("TempCleaner.log.1");
+        assert!(rotated.exists());
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"old contents");
+
+        // Below the limit nothing is moved.
+        std::fs::write(&path, b"new").unwrap();
+        rotate_log_if_needed(&path, 1024);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

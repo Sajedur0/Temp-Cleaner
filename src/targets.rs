@@ -6,7 +6,8 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::cleaner::{CleanMode, Target};
 use crate::cli::{Category, Config};
@@ -23,10 +24,16 @@ fn windows_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
+fn system_drive() -> PathBuf {
+    windows_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
 fn local_app_data() -> Option<PathBuf> {
-    env_path("LOCALAPPDATA").or_else(|| {
-        env_path("USERPROFILE").map(|p| p.join("AppData").join("Local"))
-    })
+    env_path("LOCALAPPDATA")
+        .or_else(|| env_path("USERPROFILE").map(|p| p.join("AppData").join("Local")))
 }
 
 fn program_data() -> PathBuf {
@@ -38,6 +45,39 @@ fn user_temp() -> Option<PathBuf> {
         .or_else(|| env_path("TMP"))
         .or_else(|| local_app_data().map(|p| p.join("Temp")))
 }
+
+/// Direct sub-directories of `path`, sorted for deterministic output. Links
+/// are skipped and read errors are ignored (the target simply is not added).
+fn subdirs(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+            if is_link {
+                continue;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Profile folders that are not a real user's profile.
+fn is_pseudo_profile(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "public" | "default" | "default user" | "all users" | "defaultuser0" | "wdagutilityaccount"
+    )
+}
+
+/// Cache folders inside one Chromium profile directory.
+const CHROMIUM_CACHES: &[&str] = &["Cache", "Code Cache", "GPUCache"];
+/// Cache folders inside one Firefox profile directory.
+const FIREFOX_CACHES: &[&str] = &["cache2", "startupCache"];
 
 /// All candidate targets for the enabled categories. Missing folders are
 /// kept in the list; the engine reports them as non-existent and moves on.
@@ -207,16 +247,11 @@ pub fn build_targets(cfg: &Config) -> Vec<Target> {
     if cfg.category_enabled(Category::PreviousWindows) {
         // Everything Disk Cleanup's "Previous Windows installation(s)"
         // handler removes. Opt-in: it is irreversible.
-        // %WINDIR% is `C:\Windows`, so its parent is the system drive root.
-        let system_drive = match windir.parent() {
-            Some(root) => root.to_path_buf(),
-            None => PathBuf::from("C:\\"),
-        };
         for name in ["Windows.old", "$WINDOWS.~BT", "$WINDOWS.~WS"] {
             targets.push(Target::new(
                 name,
                 Category::PreviousWindows,
-                system_drive.join(name),
+                system_drive().join(name),
                 CleanMode::AllContents,
             ));
         }
@@ -229,6 +264,92 @@ pub fn build_targets(cfg: &Config) -> Vec<Target> {
             windir.join("SoftwareDistribution").join("Download"),
             CleanMode::AllContents,
         ));
+    }
+
+    if cfg.category_enabled(Category::OtherUsersTemp) {
+        let me = env::var("USERNAME").ok().map(|u| u.to_ascii_lowercase());
+        for user_dir in subdirs(&system_drive().join("Users")) {
+            let name = match user_dir.file_name().and_then(|s| s.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if is_pseudo_profile(&name) {
+                continue;
+            }
+            if me.as_deref() == Some(name.to_ascii_lowercase().as_str()) {
+                continue; // the current user is already covered by UserTemp
+            }
+            targets.push(Target::new(
+                &format!("User temp ({name})"),
+                Category::OtherUsersTemp,
+                user_dir.join("AppData").join("Local").join("Temp"),
+                CleanMode::AllContents,
+            ));
+        }
+    }
+
+    if cfg.category_enabled(Category::BrowserCache) {
+        if let Some(local) = &local {
+            // Chromium-based browsers: one "User Data" folder per browser,
+            // one sub-folder per profile.
+            let browsers: [(&str, [&str; 3]); 3] = [
+                ("Chrome", ["Google", "Chrome", "User Data"]),
+                ("Edge", ["Microsoft", "Edge", "User Data"]),
+                ("Brave", ["BraveSoftware", "Brave-Browser", "User Data"]),
+            ];
+            for (browser, parts) in browsers {
+                let mut base = local.clone();
+                for part in parts {
+                    base.push(part);
+                }
+                for profile in subdirs(&base) {
+                    let pname = profile
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let lower = pname.to_ascii_lowercase();
+                    let is_profile = lower == "default"
+                        || lower.starts_with("profile ")
+                        || lower == "guest profile"
+                        || lower == "system profile";
+                    if !is_profile {
+                        continue;
+                    }
+                    for cache in CHROMIUM_CACHES {
+                        let path = profile.join(cache);
+                        if path.is_dir() {
+                            targets.push(Target::new(
+                                &format!("{browser} cache ({pname} / {cache})"),
+                                Category::BrowserCache,
+                                path,
+                                CleanMode::AllContents,
+                            ));
+                        }
+                    }
+                }
+            }
+            // Firefox keeps its caches inside each profile folder.
+            let ff_profiles = local.join("Mozilla").join("Firefox").join("Profiles");
+            for profile in subdirs(&ff_profiles) {
+                let pname = profile
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                for cache in FIREFOX_CACHES {
+                    let path = profile.join(cache);
+                    if path.is_dir() {
+                        targets.push(Target::new(
+                            &format!("Firefox cache ({pname} / {cache})"),
+                            Category::BrowserCache,
+                            path,
+                            CleanMode::AllContents,
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     dedupe(targets)
@@ -258,7 +379,12 @@ mod tests {
     #[test]
     fn dedupe_drops_case_insensitive_duplicates() {
         let mk = |p: &str| {
-            Target::new("t", Category::UserTemp, PathBuf::from(p), CleanMode::AllContents)
+            Target::new(
+                "t",
+                Category::UserTemp,
+                PathBuf::from(p),
+                CleanMode::AllContents,
+            )
         };
         let out = dedupe(vec![
             mk(r"C:\Users\a\AppData\Local\Temp"),
@@ -277,5 +403,33 @@ mod tests {
         let targets = build_targets(&cfg);
         assert!(!targets.is_empty());
         assert!(targets.iter().all(|t| t.category == Category::Prefetch));
+    }
+
+    #[test]
+    fn opt_in_categories_add_targets_only_when_enabled() {
+        let base = Config {
+            only: Some(vec![Category::OtherUsersTemp]),
+            ..Config::default()
+        };
+        // `--only other-users` implies the opt-in category, so this must not
+        // panic and every target (if any) belongs to it.
+        for t in build_targets(&base) {
+            assert_eq!(t.category, Category::OtherUsersTemp);
+        }
+        let browsers = Config {
+            only: Some(vec![Category::BrowserCache]),
+            ..Config::default()
+        };
+        for t in build_targets(&browsers) {
+            assert_eq!(t.category, Category::BrowserCache);
+        }
+    }
+
+    #[test]
+    fn pseudo_profiles_are_skipped() {
+        assert!(is_pseudo_profile("Public"));
+        assert!(is_pseudo_profile("Default"));
+        assert!(is_pseudo_profile("defaultuser0"));
+        assert!(!is_pseudo_profile("Alice"));
     }
 }

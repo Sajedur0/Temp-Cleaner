@@ -1,6 +1,11 @@
-// Embeds a manifest so Windows asks for Administrator rights on launch.
+// Embeds a manifest, the application icon and version information.
+//
+// The manifest requests `asInvoker` (not `requireAdministrator`) so that
+// `--help`, `--dry-run`, unit tests and non-elevated user-temp cleans never
+// trigger a UAC prompt. The double-click GUI flow asks for elevation itself
+// through `ShellExecuteW("runas")`; console runs keep the rights of the shell
+// they were started from (a scheduled task must never wait for a prompt).
 // (C:\Windows\Temp and C:\Windows\Prefetch need admin access to be cleaned.)
-// Also embeds the application icon and version information.
 
 #[cfg(windows)]
 fn main() {
@@ -13,7 +18,7 @@ fn main() {
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>
@@ -25,13 +30,17 @@ fn main() {
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>
 </assembly>"#,
     );
     res.set_icon("assets/icon.ico");
-    res.set("FileDescription", "Temp Cleaner — temporary file cleaner for Windows");
+    res.set(
+        "FileDescription",
+        "Temp Cleaner — temporary file cleaner for Windows",
+    );
     res.set("ProductName", "Temp Cleaner");
     res.set("InternalName", "TempCleaner");
     res.set("OriginalFilename", "TempCleaner.exe");
