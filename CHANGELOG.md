@@ -8,6 +8,13 @@ and this project adheres to
 
 ---
 
+## [1.0.1] — 2026-12-22
+
+- Version bump and release build preparation
+- Enhanced README with icon and design overhaul
+- Improved Git tag and release workflow
+- Bug fixes and stability improvements
+
 ## [1.0.0] — 2026-11-04
 
 First stable release of Temp Cleaner for Windows.
