@@ -2,17 +2,35 @@
 
 # 🧹 Temp Cleaner
 
+<img src="https://raw.githubusercontent.com/Sajedur0/Temp-Cleaner/main/assets/icon.ico" alt="Temp Cleaner" width="128" style="filter: drop-shadow(0 0 10px rgba(0,0,0,0.3)); margin: 10px 0;">
+
 **A fast, safe temporary-file cleaner for Windows — written in Rust.**
 
-[![Release](https://img.shields.io/github/v/release/Sajedur0/Temp-Cleaner?label=release&color=2f6feb)](https://github.com/Sajedur0/Temp-Cleaner/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Sajedur0/Temp-Cleaner?label=%20&color=2f6feb)](https://github.com/Sajedur0/Temp-Cleaner/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Sajedur0/Temp-Cleaner/total?color=2f6feb)](https://github.com/Sajedur0/Temp-Cleaner/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
-[![Build](https://github.com/Sajedur0/Temp-Cleaner/actions/workflows/build.yml/badge.svg)](https://github.com/Sajedur0/Temp-Cleaner/actions/workflows/build.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/Sajedur0/Temp-Cleaner/build.yml?branch=main)](https://github.com/Sajedur0/Temp-Cleaner/actions/workflows/build.yml)
 
-*Double-click → scan → review → confirm → toast summary.*
-*Or drive it entirely from the command line / Task Scheduler.*
+<p style="margin: 20px 0; color: #666;">🎯 Double-click to clean • 🤖 Full CLI automation • 🛡️ Safe by default • 📦 Zero dependencies</p>
+
+<div align="center" style="margin: 25px 0; padding: 20px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); border-radius: 15; color: white; box-shadow: 0 8px 32px rgba(0,0,0,0.1);">
+
+# 🌟 Features at a Glance
+
+| Feature | Description |
+|---|---|
+| 📊 **Smart Scan** | Detects all cleanable locations with one pass |
+| 🛡️ **Safe by Default** | Keeps files modified within 24 hours |
+| 💾 **Honest Reporting** | Exact counts of deleted, freed, and skipped files |
+| 🔒 **Protected Paths** | Refuses system folders and drive roots |
+| 🔗 **Symlink Safe** | Removes links without following targets |
+| 📢 **Toast Notifications** | Summary pops up after each run |
+| ⚡ **CLI Power** | Full command-line interface for automation |
+| 📦 **Zero Footprint** | Single native binary, no runtime deps |
+| 🕒 **Scheduled Cleaning** | Task Scheduler integration ready |
+| 🌐 **Windows Only** | Optimized for Windows 10/11 |
 
 </div>
 
